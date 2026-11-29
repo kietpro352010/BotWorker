@@ -608,6 +608,14 @@ class ManagerReporter {
     return this.flushEventQueue();
   }
 
+  clearQueuedEvents() {
+    this.eventQueue = [];
+    if (this.eventFlushTimer) {
+      clearTimeout(this.eventFlushTimer);
+      this.eventFlushTimer = null;
+    }
+  }
+
   reset() {
     this.stopping = false;
     this.stopController = new AbortController();

@@ -140,6 +140,9 @@ class WorkerFleet {
       session.on('event', (event) => {
         reporter.enqueueEvent(event);
       });
+      session.on('reset', () => {
+        reporter.clearQueuedEvents();
+      });
       session.on('state', (status) => {
         void reporter.heartbeat(status).catch(() => {});
       });

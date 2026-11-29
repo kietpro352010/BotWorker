@@ -2387,6 +2387,47 @@ async function testW18ResourceAndAdaptivePollingOptimizations() {
   console.log('✅ 18. [W-18] Worker telemetry, empty inventory cache & adaptive timer verified.');
 }
 
+async function testW19ResetWipesProxyAndChatState() {
+  console.log('19. [W-19] Testing WorkerRuntime stop(reset-data/reset-customer) wipes proxy, creds, chat signatures & reporter queue...');
+  const fleet = new WorkerFleet({
+    managerUrl: 'http://127.0.0.1:65531',
+    autoStart: false,
+    bots: [{
+      workerId: 'w-w19',
+      transport: 'wispbyte-poll',
+      secret: 'secret-w19',
+      mc: { hosts: ['kingmc.vn'], port: 25565, username: '', password: '' },
+      afk: { mode: 'still' }
+    }]
+  }, quietLogger, { fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true }), headers: new Headers() }) });
+
+  const inst = fleet.get('w-w19');
+  assert.ok(inst);
+  inst.session.applyManagerCredentials({ username: 'PlayerReset', password: 'pw' });
+  inst.session.applyManagerSettings({ proxyUrl: 'socks5://u:p@8.8.4.4:1080' });
+  inst.session.recordChatSignature?.('chat:hello');
+  inst.session.recentChatSignatures.set('chat:hello', Date.now());
+  inst.reporter.enqueueEvent({ type: 'chat', message: 'Old message' });
+  assert.ok(inst.session.proxy, 'proxy should be populated before reset');
+  assert.strictEqual(inst.reporter.eventQueue.length, 1);
+
+  const stopRes = await inst.runtime.execute('stop', { reason: 'reset-data' }, { skipManagerRefresh: true });
+  assert.strictEqual(stopRes.state, 'stopped');
+  assert.strictEqual(inst.session.proxy, null, 'stop(reset-data) must wipe in-memory proxy');
+  assert.strictEqual(inst.session.username, '', 'stop(reset-data) must clear username');
+  assert.strictEqual(inst.session.recentChatSignatures.size, 0, 'stop(reset-data) must clear recentChatSignatures');
+  assert.strictEqual(inst.reporter.eventQueue.length, 0, 'stop(reset-data) must purge queued reporter events');
+
+  inst.session.applyManagerCredentials({ username: 'PlayerReset2', password: 'pw2' });
+  inst.session.applyManagerSettings({ proxyUrl: 'socks5://8.8.8.8:1080' });
+  inst.reporter.enqueueEvent({ type: 'chat', message: 'Old message 2' });
+  await inst.runtime.execute('stop', { reason: 'reset-customer' }, { skipManagerRefresh: true });
+  assert.strictEqual(inst.session.proxy, null, 'stop(reset-customer) must wipe in-memory proxy');
+  assert.strictEqual(inst.reporter.eventQueue.length, 0, 'stop(reset-customer) must purge queued reporter events');
+  await inst.session.stop('test_cleanup', { emitEvent: false });
+  console.log('✅ 19. [W-19] Reset proxy, chat signatures & reporter queue cleanup verified.');
+}
+
 async function main() {
   console.log('--- [WORKER DEEP AUDIT FIXES REGRESSION TESTS] ---');
   await testW01NonLifecycleTimeoutPreservesSession();
@@ -2407,6 +2448,7 @@ async function main() {
   await testW16SnapshotCacheFreshnessAndDebounce();
   await testW17BootstrapManuallyStoppedGuard();
   await testW18ResourceAndAdaptivePollingOptimizations();
+  await testW19ResetWipesProxyAndChatState();
   console.log('\n🎉 ALL WORKER DEEP AUDIT FIXES REGRESSION TESTS PASSED 100%!');
 }
 

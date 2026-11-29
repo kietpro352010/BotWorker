@@ -343,7 +343,14 @@ class WorkerRuntime {
         if (!skipManagerRefresh) await this.refreshManagerConfig({ signal, applyManualStop: false });
         if (signal?.aborted) throw createAbortError(signal.reason, action);
         return this.session.start({ signal });
-      case 'stop': return this.session.stop('manager_stop', { signal });
+      case 'stop': {
+        const stopReason = String(payload?.reason || '').trim().toLowerCase();
+        if (stopReason === 'reset-customer' || stopReason === 'reset-data') {
+          await this.session.resetData({ signal });
+          return this.session.getStatus();
+        }
+        return this.session.stop('manager_stop', { signal });
+      }
       case 'restart':
       case 'reconnect':
         if (!skipManagerRefresh) await this.refreshManagerConfig({ signal, applyManualStop: false });

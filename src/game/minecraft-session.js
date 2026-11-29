@@ -1528,6 +1528,12 @@ class MinecraftSession extends EventEmitter {
     this.password = '';
     this.proxy = null;
     this.proxyConfigError = null;
+    if (this.recentChatSignatures && typeof this.recentChatSignatures.clear === 'function') {
+      this.recentChatSignatures.clear();
+    }
+    if (!this.hostPublicIp && typeof this.resolvePublicIp === 'function') {
+      void this.resolvePublicIp();
+    }
     this.connectedAt = null;
     this.connectedAtIso = null;
     this.auth.setPassword('');
@@ -1540,6 +1546,7 @@ class MinecraftSession extends EventEmitter {
     this.lastKickReason = null;
     this.state = 'stopped';
     this.lastStateAt = new Date().toISOString();
+    this.emit('reset');
     this.emit('state', this.getStatus());
     return { ok: true, worker: this.getStatus() };
   }
