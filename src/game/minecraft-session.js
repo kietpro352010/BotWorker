@@ -95,14 +95,14 @@ function setBoundedMapFifo(map, key, value, maxEntries = 200) {
   map.set(key, value);
 }
 
-const SERVER_RESTRICTION_HINT_REGEX = /mainten|b[aả]o\s*tr|ban|c[aấ]m|gi[oớ]i\s*h[aạ]n|\bip\b|[\u0300-\u036f]/i;
+const SERVER_RESTRICTION_HINT_REGEX = /mainten|b[aả]o\s*tr|ban|c[aấ]m|kh[oó]a|gi[oớ]i\s*h[aạ]n|tr[uù]ng|\bip\b|[\u0300-\u036f]/i;
 
 function classifyServerText(message) {
   if (!message || !SERVER_RESTRICTION_HINT_REGEX.test(message)) return null;
   const text = normalize(message);
   if (/bao tri|maintenance/.test(text)) return 'maintenance';
-  if (/your ip is banned|ip bi cam|dia chi ip cua ban da bi|vuot qua gioi han toi da dang ky|gioi han.*dang ky/.test(text)) return 'ip_limited';
-  if (/you (?:are|have been) banned|permanently banned|tai khoan.*bi cam|ban vinh vien|bi ban khoi server/.test(text)) return 'banned';
+  if (/your ip is banned|ip bi cam|dia chi ip cua ban da bi|vuot qua gioi han toi da dang ky|gioi han.*dang ky|trung ip|qua nhieu tai khoan.*ip|too many connections|already connected from this ip|gioi han ket noi.*ip/.test(text)) return 'ip_limited';
+  if (/you (?:are|have been) banned|permanently banned|temporarily banned|tai khoan.*bi (?:cam|khoa|ban)|ban vinh vien|bi ban khoi server/.test(text)) return 'banned';
   return null;
 }
 
@@ -240,12 +240,9 @@ class MinecraftSession extends EventEmitter {
       this.abortPending(this._abortReasonFromSignal(signal));
       return this.getStatus();
     }
-    if (this.restriction) {
-      return {
-        ok: false, error: 'worker_restricted', code: 'WORKER_RESTRICTED', status: 409,
-        detail: 'Worker is held by a Manager restriction and cannot start.', worker: this.getStatus()
-      };
-    }
+    this.restriction = null;
+    this.lastError = null;
+    this.lastKickReason = null;
     if (!this.hasCredentials()) {
       this.manualStop = true;
       this.lastError = 'Minecraft account credentials are not configured in Web Dashboard or Discord.';
@@ -307,11 +304,8 @@ class MinecraftSession extends EventEmitter {
       this.abortPending(this._abortReasonFromSignal(signal));
       return this.getStatus();
     }
-    if (this.restriction) {
-      return {
-        ok: false, error: 'worker_restricted', code: 'WORKER_RESTRICTED', status: 409,
-        detail: 'Worker is held by a Manager restriction and cannot connect.', worker: this.getStatus()
-      };
+    if (this.restriction && this.restriction !== 'manager_check_failed') {
+      this.restriction = null;
     }
     if (!this.proxy && this.proxyConfigError) {
       this.lastError = this.proxyConfigError;
@@ -870,11 +864,11 @@ class MinecraftSession extends EventEmitter {
         void this.stop('scheduled_stop').catch(() => {});
       }
     } else if (act === 'start') {
-      if (this.manualStop && !this.restriction && this.hasCredentials()) {
+      if (this.manualStop && this.restriction !== 'manager_check_failed' && this.hasCredentials()) {
         void this.start().catch(() => {});
       }
     } else if (act === 'restart' || act === 'reconnect') {
-      if (!this.restriction && this.hasCredentials()) {
+      if (this.restriction !== 'manager_check_failed' && this.hasCredentials()) {
         void this.restart().catch(() => {});
       }
     } else if (act === 'command' || act === 'chat') {
@@ -1367,16 +1361,27 @@ class MinecraftSession extends EventEmitter {
   }
 
   pauseForRestriction(kind, message) {
-    this.restriction = kind;
-    this.lastKickReason = redactAuditValue(cleanText(message)).slice(0, 300);
-    this.setState(kind, kind === 'ip_limited' ? 'server_ip_limit' : 'server_ban');
-    this.emit('event', { type: kind, message: this.lastKickReason });
+    // Server ban / duplicate IP / kick notices must NEVER lock or block the worker:
+    // notify User & Admin clearly and stop only the current failing session so the user
+    // can immediately change account/proxy or press Start/Restart again.
+    if (this.restriction !== 'manager_check_failed') {
+      this.restriction = null;
+    }
+    const cleanMsg = redactAuditValue(cleanText(message)).slice(0, 300);
+    this.lastKickReason = cleanMsg;
+    this.lastError = cleanMsg;
     this.manualStop = true;
     this.isInAfkState = false;
     this.wasAfkBeforeDisconnect = false;
     const bot = this.bot;
     this.bot = null;
     this.cleanupSessionResources(bot);
+    this.setState(kind, kind === 'ip_limited' ? 'server_ip_limit' : 'server_ban');
+    this.emit('event', {
+      type: kind,
+      reason: cleanMsg,
+      message: cleanMsg
+    });
   }
 
   scheduleReconnect(delayOverride) {
@@ -1477,12 +1482,9 @@ class MinecraftSession extends EventEmitter {
       this.abortPending(this._abortReasonFromSignal(signal));
       return this.getStatus();
     }
-    if (this.restriction) {
-      return {
-        ok: false, error: 'worker_restricted', code: 'WORKER_RESTRICTED', status: 409,
-        detail: 'Worker is held by a Manager restriction and cannot restart.', worker: this.getStatus()
-      };
-    }
+    this.restriction = null;
+    this.lastError = null;
+    this.lastKickReason = null;
     await this.stop('manager_restart');
     if (signal?.aborted) {
       this.abortPending(this._abortReasonFromSignal(signal));
@@ -1551,6 +1553,15 @@ class MinecraftSession extends EventEmitter {
       this.username = '';
       this.password = '';
       this.auth.setPassword('');
+      if (this.restriction !== 'manager_check_failed') {
+        this.restriction = null;
+      }
+      if (['ip_limited', 'banned', 'error', 'kicked'].includes(this.state)) {
+        this.state = 'stopped';
+        this.lastKickReason = null;
+        this.lastError = null;
+        this.lastStateAt = new Date().toISOString();
+      }
       return true;
     }
     if (!credentials || typeof credentials !== 'object') return false;
@@ -1563,46 +1574,42 @@ class MinecraftSession extends EventEmitter {
       throw new Error('Manager Minecraft credentials are invalid.');
     }
     const prevUsername = this.username;
+    const prevPassword = this.password;
     this.username = username;
     this.password = password;
     this.auth.setPassword(password);
-    if (this.restriction === 'banned' && prevUsername && prevUsername !== username) {
+    if (this.restriction && this.restriction !== 'manager_check_failed') {
       this.restriction = null;
+    }
+    if (['ip_limited', 'banned'].includes(this.state) && (prevUsername !== username || prevPassword !== password)) {
       this.state = 'stopped';
       this.lastKickReason = null;
+      this.lastError = null;
       this.lastStateAt = new Date().toISOString();
     }
     return true;
   }
 
   restoreManagerState({ restricted, restriction, state } = {}) {
-    const recoveredRestriction = restriction || (['ip_limited', 'banned'].includes(state) ? state : null);
-    if (restricted === false && !recoveredRestriction) {
-      if (this.restriction) {
-        this.restriction = null;
+    // Workers are never locked by server restrictions (banned / ip_limited / manager_hold).
+    // Clear any stale server restriction instead of re-locking the worker on bootstrap.
+    if (this.restriction && this.restriction !== 'manager_check_failed') {
+      this.restriction = null;
+      if (['ip_limited', 'banned'].includes(this.state)) {
         this.manualStop = true;
         this.state = 'stopped';
         this.lastKickReason = null;
+        this.lastError = null;
         this.lastStateAt = new Date().toISOString();
-        this.logger.info('worker_manager_hold_cleared');
-        this.emit('state', this.getStatus());
-        return true;
       }
-      return false;
+      this.logger.info('worker_manager_hold_cleared', {
+        ignoredRestriction: restriction || (restricted ? 'restricted' : null),
+        ignoredState: state || null
+      });
+      this.emit('state', this.getStatus());
+      return true;
     }
-    if (!restricted && !recoveredRestriction) return false;
-    this.restriction = recoveredRestriction || 'manager_hold';
-    this.manualStop = true;
-    this.generation += 1;
-    this.clearTimers();
-    const bot = this.bot;
-    this.bot = null;
-    this.cleanupSessionResources(bot);
-    this.state = ['ip_limited', 'banned'].includes(this.restriction) ? this.restriction : 'stopped';
-    this.lastStateAt = new Date().toISOString();
-    this.logger.warn('worker_hold_restored', { restriction: this.restriction });
-    this.emit('state', this.getStatus());
-    return true;
+    return false;
   }
 
   applyManagerSettings(settings = {}) {
@@ -1620,10 +1627,13 @@ class MinecraftSession extends EventEmitter {
           : '';
         this.proxy = nextProxy;
         this.proxyConfigError = null;
-        if (this.restriction === 'ip_limited' && nextProxySig !== prevProxySig) {
+        if (this.restriction && this.restriction !== 'manager_check_failed') {
           this.restriction = null;
+        }
+        if (['ip_limited', 'banned'].includes(this.state) && nextProxySig !== prevProxySig) {
           this.state = 'stopped';
           this.lastKickReason = null;
+          this.lastError = null;
           this.lastStateAt = new Date().toISOString();
         }
       } catch (err) {
@@ -1944,18 +1954,20 @@ class MinecraftSession extends EventEmitter {
   }
 
   async setProxy(value, { signal } = {}) {
-    if (this.restriction && this.restriction !== 'ip_limited') {
-      throw new Error('Proxy settings cannot be changed while the worker is on a server restriction hold.');
-    }
     const proxy = parseSocksProxy(value, 'proxy');
     const shouldReconnect = Boolean(this.bot && ['online', 'entering', 'connecting', 'authenticating'].includes(this.state));
     this.proxy = proxy;
     this.proxyConfigError = null;
-    const clearedRestriction = this.restriction === 'ip_limited' ? 'ip_limited' : null;
-    if (clearedRestriction) {
+    const clearedRestriction = (this.restriction && this.restriction !== 'manager_check_failed')
+      ? this.restriction
+      : (['ip_limited', 'banned'].includes(this.state) ? this.state : null);
+    if (this.restriction && this.restriction !== 'manager_check_failed') {
       this.restriction = null;
+    }
+    if (clearedRestriction) {
       this.state = 'stopped';
       this.lastKickReason = null;
+      this.lastError = null;
       this.lastStateAt = new Date().toISOString();
       this.emit('state', this.getStatus());
     }

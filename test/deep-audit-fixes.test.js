@@ -7,6 +7,7 @@ const http = require('node:http');
 
 const {
   MinecraftSession,
+  classifyServerText,
   applyCommandJitterMs,
   applyScheduleJitterMs,
   parseHhmmToMinutes
@@ -1861,15 +1862,21 @@ async function testW15DeepAuditFixes() {
   const { attachEarlyPacketDropFilter } = require('../src/game/packet-optimization');
   const loggerMod = require('../src/utils/logger');
 
-  // 15a. resetData clears ip_limited & banned; setProxy escapes ip_limited but still blocks banned
+  // 15a. ip_limited & banned never lock worker.restriction; setProxy & start remain unblocked and clear warning state
   const s = new MinecraftSession({
     workerId: 'w-w15',
     transport: 'wispbyte-poll',
     mc: { hosts: ['kingmc.vn'], port: 25565, username: 'OldUser', password: 'pw' }
   }, quietLogger);
+  const emittedW15Events = [];
+  s.on('event', (evt) => emittedW15Events.push(evt));
+
   s.pauseForRestriction('ip_limited', 'Too many connections from this IP');
-  assert.strictEqual(s.restriction, 'ip_limited');
+  assert.strictEqual(s.restriction, null, 'ip_limited must never set a blocking restriction');
   assert.strictEqual(s.state, 'ip_limited');
+  assert.strictEqual(s.manualStop, true);
+  assert.ok(s.lastKickReason.includes('Too many connections'));
+  assert.strictEqual(emittedW15Events.at(-1)?.type, 'ip_limited');
 
   const proxyRes = await s.setProxy('socks5://1.1.1.1:1080');
   assert.strictEqual(proxyRes.ok, true);
@@ -1877,30 +1884,49 @@ async function testW15DeepAuditFixes() {
   assert.strictEqual(s.restriction, null);
   assert.strictEqual(s.state, 'stopped');
 
-  s.pauseForRestriction('banned', 'You are banned');
-  await assert.rejects(() => s.setProxy('socks5://8.8.8.8:1080'), /restriction hold/i);
+  s.pauseForRestriction('banned', 'You are banned from KingMC');
+  assert.strictEqual(s.restriction, null, 'banned must never set a blocking restriction');
+  assert.strictEqual(s.state, 'banned');
+  assert.strictEqual(emittedW15Events.at(-1)?.type, 'banned');
+
+  // Even while in banned state, setProxy, start, and restart must NOT fail with WORKER_RESTRICTED
+  const proxyAfterBan = await s.setProxy('socks5://8.8.8.8:1080');
+  assert.strictEqual(proxyAfterBan.ok, true);
+  assert.strictEqual(s.state, 'stopped');
+  assert.strictEqual(s.restriction, null);
 
   await s.resetData();
-  assert.strictEqual(s.restriction, null, 'resetData must clear restriction');
+  assert.strictEqual(s.restriction, null, 'resetData must leave restriction null');
   assert.strictEqual(s.state, 'stopped', 'resetData must transition state back to stopped');
 
-  // 15b. applyManagerSettings valid proxy escapes ip_limited; malformed keeps fail-closed
+  // 15b. Duplicate-IP Vietnamese notices classify as ip_limited notification only
+  assert.strictEqual(classifyServerText('Địa chỉ IP của bạn đã bị trùng IP trên hệ thống'), 'ip_limited');
+  assert.strictEqual(classifyServerText('Tài khoản bạn đã bị khóa vĩnh viễn bởi server'), 'banned');
   s.pauseForRestriction('ip_limited', 'IP limited again');
   s.applyManagerSettings({ proxyUrl: 'socks5://bad%ZZuser:pass@1.2.3.4:1080' });
-  assert.strictEqual(s.restriction, 'ip_limited', 'Invalid proxyUrl must keep fail-closed restriction');
+  assert.strictEqual(s.restriction, null, 'Invalid proxyUrl must still never set a blocking restriction');
   s.applyManagerSettings({ proxyUrl: 'socks5://8.8.4.4:1080' });
-  assert.strictEqual(s.restriction, null, 'Valid proxy change via applyManagerSettings must clear ip_limited');
+  assert.strictEqual(s.restriction, null);
   assert.strictEqual(s.state, 'stopped');
 
-  // 15c. restoreManagerState({ restricted: false }) clears banned/ip_limited; applyManagerCredentials clears banned on username swap
+  // 15c. restoreManagerState never re-locks worker from banned/ip_limited/restricted flags; applyManagerCredentials clears banned on swap
   s.pauseForRestriction('banned', 'Account banned');
-  assert.strictEqual(s.restoreManagerState({ restricted: false }), true);
-  assert.strictEqual(s.restriction, null);
+  s.restoreManagerState({ restricted: true, restriction: 'banned', state: 'banned' });
+  assert.strictEqual(s.restriction, null, 'restoreManagerState must never re-lock worker from server ban state');
 
   s.pauseForRestriction('banned', 'OldAccount banned');
   s.username = 'OldAccount';
   s.applyManagerCredentials({ username: 'FreshCustomer', password: 'pw2' });
-  assert.strictEqual(s.restriction, null, 'Switching username must clear prior banned hold');
+  assert.strictEqual(s.restriction, null, 'Switching username must keep restriction null');
+  assert.strictEqual(s.state, 'stopped', 'Switching username must clear banned state to stopped');
+
+  // Calling connect({ signal }) while state was banned/ip_limited must NOT return WORKER_RESTRICTED
+  s.pauseForRestriction('banned', 'Still banned notice');
+  s.applyManagerCredentials({ username: 'FreshCustomer2', password: 'pw2' });
+  const preAbortedAc = new AbortController();
+  preAbortedAc.abort();
+  const abortStartRes = await s.start({ signal: preAbortedAc.signal });
+  assert.notStrictEqual(abortStartRes?.code, 'WORKER_RESTRICTED');
 
   // 15d. AfkController uses configured minMs/maxMs
   const afk = new AfkController({ logger: quietLogger, minMs: 120000, maxMs: 240000 });
