@@ -198,7 +198,7 @@ class MinecraftSession extends EventEmitter {
     this.isInAfkState = false;
     this.wasAfkBeforeDisconnect = false;
     this.lastReconnectAttemptCount = 0;
-    this.maxReconnectAttempts = Number(config.reconnectMaxAttempts) || 8;
+    this.maxReconnectAttempts = Infinity;
     this.nextAuthAllowedAt = 0;
     this.inventoryRevision = 0;
     this.inventoryUpdateTimer = null;
@@ -1416,25 +1416,7 @@ class MinecraftSession extends EventEmitter {
       this.setState('maintenance', 'fixed_maintenance_window');
       return;
     }
-    const maxAttempts = Math.max(1, Number(this.maxReconnectAttempts || this.config.reconnectMaxAttempts) || 8);
     if (this.state !== 'maintenance') {
-      if (this.reconnectAttempts >= maxAttempts) {
-        const exhaustedAttempts = this.reconnectAttempts;
-        const wasAfk = this.wasAfkBeforeDisconnect;
-        this.logger.warn('minecraft_reconnect_limit_reached', { attempts: exhaustedAttempts, maxAttempts });
-        this.manualStop = true;
-        this.isInAfkState = false;
-        this.wasAfkBeforeDisconnect = false;
-        this.setState('error', 'max_reconnects_reached');
-        this.emit('event', {
-          type: 'reconnect_exhausted',
-          attempts: exhaustedAttempts,
-          wasAfk,
-          reason: this.lastKickReason || this.lastError || 'Kết nối thất bại liên tiếp',
-          message: `Bot đã thử kết nối lại ${exhaustedAttempts} lần liên tiếp không thành công (thời gian chờ tăng dần) nên đã tự động dừng.`
-        });
-        return;
-      }
       this.reconnectAttempts += 1;
       this.reconnectCount += 1;
       this.lastReconnectAttemptCount = this.reconnectAttempts;
@@ -1450,7 +1432,7 @@ class MinecraftSession extends EventEmitter {
     const computedDelay = Math.max(minFloorMs, Math.min(maxMs + maxOffsetMs, exponential + proportionalSpread + offsetJitter));
     const delay = delayOverride !== undefined ? delayOverride : computedDelay;
     this.setState(this.state === 'maintenance' ? 'maintenance' : 'error', 'reconnect_scheduled');
-    this.logger.info('minecraft_reconnect_scheduled', { delayMs: delay, attempt: this.reconnectAttempts, maxAttempts });
+    this.logger.info('minecraft_reconnect_scheduled', { delayMs: delay, attempt: this.reconnectAttempts, maxAttempts: null });
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       void this.connect();

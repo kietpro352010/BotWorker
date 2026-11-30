@@ -159,7 +159,7 @@ npm run start:wispbyte
 
 - **Tự động xác thực & Điều hướng sảnh KingMC:** Đợi `/login` hoặc `/register` hoàn tất rồi tự điều hướng vào cụm KingSMP.
 - **Eco Mode & Lọc gói tin thông minh (`packet-optimization.js`):** Bật/tắt physics động và loại bỏ có chọn lọc các gói tin môi trường gây tốn CPU/RAM (hiệu ứng, particle, entity thừa...) trong khi **giữ nguyên 100%** gói tin cần thiết cho gameplay, túi đồ, mở/bấm Remote GUI, chat, Totem, thức ăn và đo TPS.
-- **Chống AFK, Auto-Totem & Anti-Hungry:** Tự trang bị Totem vào offhand, ăn tự động và báo sự kiện (`bot_death`, `low_totem`, `afk_kicked`, `afk_recovered`, `reconnect_exhausted`) về Manager.
+- **Chống AFK, Auto-Totem & Anti-Hungry:** Tự trang bị Totem vào offhand, ăn tự động, tự kết nối lại vô hạn (exponential backoff kèm jitter) và báo sự kiện (`bot_death`, `low_totem`, `afk_kicked`, `afk_recovered`) về Manager.
 - **Lịch trình từ Manager & Bảo trì KingMC (04:30 – 05:30 UTC+7):** Tự đồng bộ cài đặt qua `settingsRevision`, chạy Spawn Commands, Auto-Chat, hẹn giờ Bật/Tắt và tạm nghỉ trong khung bảo trì `Asia/Ho_Chi_Minh`.
 - **Memory Watchdog & Postinstall Cleanup:** Quét dọn memory theo `heap_size_limit` V8 (tránh ép GC liên tục gây spike CPU) và [`scripts/postinstall.js`](scripts/postinstall.js) loại bỏ dữ liệu Bedrock / recipe thừa khi cài đặt.
 

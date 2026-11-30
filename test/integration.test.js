@@ -128,12 +128,13 @@ async function runTests() {
   await p1;
   console.log('✅ 5. Lifecycle Mutex: Concurrent conflicting actions blocked.');
 
-  // 6. MinecraftSession Bounded Reconnect & Cancel on Stop/Reset
-  console.log('6. Checking MinecraftSession Bounded Reconnect...');
+  // 6. MinecraftSession Infinite Reconnect & Cancel on Stop/Reset
+  console.log('6. Checking MinecraftSession Infinite Reconnect...');
   const { MinecraftSession } = require('../src/game/minecraft-session');
   const session = new MinecraftSession({
     workerId: 'test_session',
     botNumber: 1,
+    autoReconnect: true,
     reconnectMaxAttempts: 25,
     reconnectBaseMs: 100,
     mc: {
@@ -143,16 +144,25 @@ async function runTests() {
     }
   }, console);
 
-  assert.strictEqual(session.config.reconnectMaxAttempts, 25, 'Default reconnect max attempts must be 25');
+  assert.strictEqual(session.maxReconnectAttempts, Infinity, 'Reconnect limit must be disabled (Infinity)');
   assert.strictEqual(session.reconnectAttempts, 0, 'Initial reconnect attempts must be 0');
+
+  // Verify reconnecting continues past high attempt counts instead of stopping
+  session.manualStop = false;
+  session.reconnectAttempts = 100;
+  session.scheduleReconnect();
+  assert.strictEqual(session.manualStop, false, 'High reconnect attempt count must never set manualStop');
+  assert.strictEqual(session.reconnectAttempts, 101, 'Reconnect attempts must keep incrementing without cap');
+  assert.notStrictEqual(session.reconnectTimer, null, 'Reconnect timer must keep scheduling');
 
   // Trigger stop and verify generation increments and reconnect cancels
   const initialGen = session.generation;
   await session.stop();
+  assert.strictEqual(session.reconnectTimer, null, 'Stop must cancel scheduled reconnect timer');
   assert.strictEqual(session.generation, initialGen + 1, 'Stop must increment generation to invalidate reconnect callbacks');
   await session.resetData();
   assert.strictEqual(session.generation, initialGen + 3, 'Reset must increment generation (including internal stop)');
-  console.log('✅ 6. Bounded Reconnect: Max 25 attempts, generation increment & cancel on stop/reset verified.');
+  console.log('✅ 6. Infinite Reconnect: Unbounded attempts, generation increment & cancel on stop/reset verified.');
 
   // 7. Execution timeout starts at execution time, NOT queue-wait time
   console.log('7. Checking execution timeout starts at execution time (not queue wait)...');

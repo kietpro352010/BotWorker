@@ -460,7 +460,7 @@ async function testW08LiveSettingsAndAutomation() {
 }
 
 async function testW09AfkAlertsAndAntiCheatJitter() {
-  console.log('9. [W-09] Testing AFK kick/recovery/reconnect_exhausted events & anti-cheat jitter (±5s commands, ±15m schedules)...');
+  console.log('9. [W-09] Testing AFK kick/recovery/unbounded reconnect events & anti-cheat jitter (±5s commands, ±15m schedules)...');
 
   // 1. Verify ±5s command jitter & ±15m schedule jitter bounds
   for (let i = 0; i < 30; i++) {
@@ -554,15 +554,17 @@ async function testW09AfkAlertsAndAntiCheatJitter() {
   assert.strictEqual(session.isInAfkState, true);
   assert.strictEqual(session.wasAfkBeforeDisconnect, false);
 
-  // 6. Exhausting maxReconnectAttempts stops reconnecting and emits reconnect_exhausted
-  session.reconnectAttempts = 3; // equals reconnectMaxAttempts=3
+  // 6. Infinite reconnect ignores legacy reconnectMaxAttempts config and never emits reconnect_exhausted
+  session.reconnectAttempts = 250; // far above legacy reconnectMaxAttempts=3
   session.state = 'error';
   session.scheduleReconnect();
-  assert.strictEqual(session.manualStop, true, 'Exhausting reconnect limit must stop reconnecting');
-  assert.strictEqual(emittedEvents.some((e) => e.type === 'reconnect_exhausted'), true, 'Exhausting reconnect limit must emit reconnect_exhausted');
+  assert.strictEqual(session.manualStop, false, 'Infinite reconnect must never set manualStop on high attempt counts');
+  assert.strictEqual(session.reconnectAttempts, 251, 'Reconnect attempt counter must keep incrementing unbounded');
+  assert.notStrictEqual(session.reconnectTimer, null, 'Reconnect timer must continue scheduling unbounded');
+  assert.strictEqual(emittedEvents.some((e) => e.type === 'reconnect_exhausted'), false, 'Infinite reconnect must never emit reconnect_exhausted');
 
   session.stop('test_cleanup', { emitEvent: false });
-  console.log('✅ 9. [W-09] AFK lifecycle alerts (afk_kicked, afk_recovered, reconnect_exhausted) & anti-cheat jitter verified.');
+  console.log('✅ 9. [W-09] AFK lifecycle alerts (afk_kicked, afk_recovered, infinite reconnect) & anti-cheat jitter verified.');
 }
 
 async function testW10UltraDeepAuditFixes() {
