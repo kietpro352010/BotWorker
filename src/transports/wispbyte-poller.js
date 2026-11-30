@@ -341,7 +341,7 @@ class WispbytePoller {
           !prepared.positionMoved &&
           this._unchangedLightPollCount >= 1 &&
           this._lastTelemetryPollSentAt > 0 &&
-          (nowPollMs - this._lastTelemetryPollSentAt < 120000)
+          (nowPollMs - this._lastTelemetryPollSentAt < 240000)
         );
         const pollBody = canOmitSteadyTelemetry
           ? { waitMs }
@@ -436,7 +436,7 @@ class WispbytePoller {
           const isIdle = ['idle', 'stopped', 'disconnected', 'error', 'afk', 'afk_locked', 'online', 'maintenance', 'ip_limited', 'banned'].includes(stateStr);
           const isInactive = ['idle', 'stopped', 'disconnected', 'maintenance', 'ip_limited', 'banned'].includes(stateStr);
           const adaptiveDelayMs = isInactive
-            ? (12000 + Math.floor(Math.random() * 6000))
+            ? (15000 + Math.floor(Math.random() * 6000))
             : (isIdle ? (8000 + Math.floor(Math.random() * 4000)) : 1500);
           await cancellableSleep(adaptiveDelayMs, this.stopController.signal);
         }

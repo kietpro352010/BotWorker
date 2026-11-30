@@ -408,7 +408,7 @@ class ManagerReporter {
 
     if (!this.stopping) {
       const isLowPriorityChat = evType === 'chat' || evType === 'message';
-      this.scheduleFlush(isLowPriorityChat ? 250 : 0);
+      this.scheduleFlush(isLowPriorityChat ? 1500 : 0);
     }
   }
 

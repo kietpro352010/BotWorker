@@ -211,6 +211,9 @@ class MinecraftSession extends EventEmitter {
     this.isVerificationKickPending = false;
     this.pendingReconnectDelayMs = null;
     this.recentChatSignatures = new Map();
+    this._chatWindowStartedAt = 0;
+    this._chatWindowCount = 0;
+    this._chunkPrunerPausedForAfk = false;
     this.respawnLocationTimer = null;
     this._locationCheckFn = null;
     this.hostPublicIp = sharedHostPublicIp;
@@ -394,10 +397,11 @@ class MinecraftSession extends EventEmitter {
         }
       }
 
+      const rawViewDist = this.config.mc.viewDistance || 'tiny';
       const options = {
         host, port: this.config.mc.port, username: this.username,
         version: this.config.mc.version,
-        viewDistance: this.config.mc.viewDistance || 'tiny',
+        viewDistance: (this.ecoMode !== false && rawViewDist === 'tiny') ? 2 : rawViewDist,
         physicsEnabled: true,
         maxCatchupTicks: 1,
         defaultChatPatterns: false,
@@ -417,6 +421,9 @@ class MinecraftSession extends EventEmitter {
       }
       this.bot = mf.createBot(options);
       const bot = this.bot;
+      if (bot.settings && typeof bot.settings === 'object') {
+        bot.settings.enableServerListing = false;
+      }
       if (typeof bot.blockAt !== 'function') bot.blockAt = () => null;
       attachEarlyPacketDropFilter(bot, {
         isOnlineAuthed: () => this.bot === bot && this.state === 'online' && this.isInAfkState === true && this.auth.isAuthenticated(),
@@ -481,7 +488,7 @@ class MinecraftSession extends EventEmitter {
       bot.on('actionBar', (json) => this.onMessage(bot, generation, json, 'actionBar'));
       bot.on('title', (json) => this.onMessage(bot, generation, json, 'title'));
       bot.on('chat', (username, message) => this.recordChat(bot, username, message));
-      bot.on('whisper', (username, message) => this.recordChat(bot, username, message));
+      bot.on('whisper', (username, message) => this.recordChat(bot, username, message, true));
       bot.on('windowOpen', (win) => {
         if (this.bot !== bot || generation !== this.generation) return;
         this._cachedWinSnap = null;
@@ -612,6 +619,10 @@ class MinecraftSession extends EventEmitter {
       if (this.bot !== bot || generation !== this.generation) return;
       this.isInAfkState = false;
       setAfkWorldChunkLock(bot, false);
+      if (this.ecoMode !== false && this._chunkPrunerPausedForAfk && !this.chunkPruneTimer) {
+        this._chunkPrunerPausedForAfk = false;
+        this.chunkPruneTimer = startChunkPruner(bot, { intervalMs: 90000, radius: 1 });
+      }
       this._lastOnlineSafeHudRef = null;
       this._lastOnlineSafeHudKey = null;
       this._lastOnlineSafeHudText = null;
@@ -1034,6 +1045,10 @@ class MinecraftSession extends EventEmitter {
 
       if (kind === 'login') {
         setAfkWorldChunkLock(bot, false);
+        if (this.ecoMode !== false && this._chunkPrunerPausedForAfk && !this.chunkPruneTimer) {
+          this._chunkPrunerPausedForAfk = false;
+          this.chunkPruneTimer = startChunkPruner(bot, { intervalMs: 90000, radius: 1 });
+        }
         if (this.state !== 'authenticating') this.setState('authenticating', 'auth_lobby');
         const now = Date.now();
         if (!this.auth.isAuthenticated() && now >= this.nextAuthAllowedAt && now - this.lastAuthSendAt >= 1500) {
@@ -1047,6 +1062,10 @@ class MinecraftSession extends EventEmitter {
         }
       } else if (kind === 'lobby') {
         setAfkWorldChunkLock(bot, false);
+        if (this.ecoMode !== false && this._chunkPrunerPausedForAfk && !this.chunkPruneTimer) {
+          this._chunkPrunerPausedForAfk = false;
+          this.chunkPruneTimer = startChunkPruner(bot, { intervalMs: 90000, radius: 1 });
+        }
         if (prevKind === 'login') {
           this.auth.markAuthenticated('login_area_exit');
         } else if (prevKind === 'unknown' && !this.password) {
@@ -1067,6 +1086,11 @@ class MinecraftSession extends EventEmitter {
         setAfkWorldChunkLock(bot, this.ecoMode !== false);
         if (bot._kingmcAfkWorldLocked) {
           this.pruneAfkPlayersIfNeeded(bot);
+          if (bot._afkChunksClearedOnce && this.chunkPruneTimer) {
+            clearInterval(this.chunkPruneTimer);
+            this.chunkPruneTimer = null;
+            this._chunkPrunerPausedForAfk = true;
+          }
         }
         if (this.state !== 'online') {
           const recoveredFromAfkDrop = this.wasAfkBeforeDisconnect;
@@ -1141,6 +1165,7 @@ class MinecraftSession extends EventEmitter {
       this._lastOnlineSafeHudRef = typeof json === 'string' ? json : null;
       this._lastOnlineSafeHudKey = rawHudKey;
       this._lastOnlineSafeHudText = text;
+      bot._client?._kingmcNoteSafeHud?.();
       return;
     }
     const safeText = redactAuditValue(text);
@@ -1531,6 +1556,8 @@ class MinecraftSession extends EventEmitter {
     if (this.recentChatSignatures && typeof this.recentChatSignatures.clear === 'function') {
       this.recentChatSignatures.clear();
     }
+    this._chatWindowStartedAt = 0;
+    this._chatWindowCount = 0;
     if (!this.hostPublicIp && typeof this.resolvePublicIp === 'function') {
       void this.resolvePublicIp();
     }
@@ -1654,6 +1681,21 @@ class MinecraftSession extends EventEmitter {
       if (this.bot && prevEco !== this.ecoMode && this.state === 'online') {
         setPhysicsEnabled(this.bot, !this.ecoMode, this.logger, 'settings_eco_mode');
         setAfkWorldChunkLock(this.bot, this.ecoMode);
+        const rawViewDist = this.config.mc.viewDistance || 'tiny';
+        const desiredViewDistance = (this.ecoMode && rawViewDist === 'tiny') ? 2 : rawViewDist;
+        try {
+          if (typeof this.bot.setSettings === 'function') {
+            this.bot.setSettings({ viewDistance: desiredViewDistance });
+          }
+        } catch (_) {}
+        if (this.ecoMode && this.bot._kingmcAfkWorldLocked && this.bot._afkChunksClearedOnce && this.chunkPruneTimer) {
+          clearInterval(this.chunkPruneTimer);
+          this.chunkPruneTimer = null;
+          this._chunkPrunerPausedForAfk = true;
+        } else if (!this.ecoMode && !this.chunkPruneTimer) {
+          this._chunkPrunerPausedForAfk = false;
+          this.chunkPruneTimer = startChunkPruner(this.bot, { intervalMs: 90000, radius: 2 });
+        }
       }
     }
     if (Object.hasOwn(settings, 'autoTotem') && settings.autoTotem !== undefined) {
@@ -2381,10 +2423,20 @@ class MinecraftSession extends EventEmitter {
     this.emit('event', { type: 'chat', message: clean, source });
   }
 
-  recordChat(bot, username, message) {
+  recordChat(bot, username, message, isWhisper = false) {
     if (this.bot !== bot || username === bot.username) return;
     const clean = redactAuditValue(cleanText(message).replace(/[\r\n\t]+/g, ' ')).slice(0, 240);
     if (!clean) return;
+    if (!isWhisper && this.state === 'online' && this.ecoMode !== false) {
+      const now = Date.now();
+      if (!this._chatWindowStartedAt || now - this._chatWindowStartedAt >= 2000) {
+        this._chatWindowStartedAt = now;
+        this._chatWindowCount = 1;
+      } else {
+        this._chatWindowCount += 1;
+        if (this._chatWindowCount > 6) return;
+      }
+    }
     this._recordChatMessage(`[${String(username || 'player').slice(0, 40)}] ${clean}`, 'chat');
   }
 
@@ -2412,6 +2464,7 @@ class MinecraftSession extends EventEmitter {
     this.inventoryUpdateTimer = null;
     this.autoChatTimer = null;
     this.chunkPruneTimer = null;
+    this._chunkPrunerPausedForAfk = false;
     this.isEatingFood = false;
   }
 

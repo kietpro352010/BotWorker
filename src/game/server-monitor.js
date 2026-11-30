@@ -30,6 +30,15 @@ class ServerMonitor {
         this.lastTimeAge = currentAge;
         this.lastTimeAt = now;
       }
+      if (this.lastTimeAge !== null) {
+        if (this.timer) {
+          clearInterval(this.timer);
+          this.timer = null;
+        }
+        if (this.onPhysicsTick && typeof this.bot.removeListener === 'function') {
+          this.bot.removeListener('physicsTick', this.onPhysicsTick);
+        }
+      }
     };
   }
 

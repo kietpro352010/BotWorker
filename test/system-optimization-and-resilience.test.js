@@ -15,9 +15,12 @@ const {
   stopEntityPruner,
   attachEarlyPacketDropFilter,
   setAfkWorldChunkLock,
+  purgeAfkWorldState,
+  buildPlayPacketLut,
   setPhysicsEnabled,
   AFK_GROUND_SENTINEL
 } = require('../src/game/packet-optimization');
+const ServerMonitor = require('../src/game/server-monitor');
 const { MinecraftSession } = require('../src/game/minecraft-session');
 
 function createSilentLogger() {
@@ -1884,6 +1887,279 @@ async function testWave7CommandIdempotencyQueueMergeAndAfkPrune() {
   console.log('✅ 18. Wave-7 poller idempotency, single-pass JSON failover, in-flight event merge & AFK pruning verified.');
 }
 
+async function testWave8ExtremeFarmZeroCopyAndBandwidthOptimization() {
+  console.log('19. Testing Wave-8 Zero-Copy Splitter, Inflate-Drop Decompressor, 1.20.4 NBT HUD, Purge & Chat Burst Cap...');
+  const { createSerializer, createDeserializer } = require('minecraft-protocol/src/transforms/serializer');
+  const { createCompressor, createDecompressor } = require('minecraft-protocol/src/transforms/compression');
+  const { createFramer, createSplitter } = require('minecraft-protocol/src/transforms/framing');
+
+  // 19a. Full TCP framing -> compression pipeline (1.20.1) with fragmented chunks & zero-copy Splitter drop
+  const ser = createSerializer({ state: 'play', isServer: true, version: '1.20.1' });
+  const comp = createCompressor(256);
+  const framer = createFramer();
+  const splitter = createSplitter();
+  const dec = createDecompressor(256, true);
+  const des = createDeserializer({ state: 'play', isServer: false, version: '1.20.1', noErrorLogging: true });
+
+  const botUuid = '123e4567-e89b-12d3-a456-426614174000';
+  const bot = new EventEmitter();
+  bot.version = '1.20.1';
+  bot.username = 'MegaFarmAfk';
+  bot.player = { uuid: botUuid };
+  bot.players = { MegaFarmAfk: bot.player };
+  bot.entity = { id: 500, position: { x: 8, y: 64, z: 8 }, yaw: 0, pitch: 0 };
+  bot.vehicle = { id: 888 };
+  bot.world = { getColumns: () => [], unloadColumn: () => {} };
+  bot.physicsEnabled = false;
+  bot._kingmcAfkWorldLocked = true;
+  bot._afkChunksClearedOnce = true;
+
+  const client = new EventEmitter();
+  client.version = '1.20.1';
+  client.protocolState = 'play';
+  client.state = 'play';
+  client.uuid = botUuid;
+  client.username = 'MegaFarmAfk';
+  client.compressionThreshold = 256;
+  client.compressor = comp;
+  client.splitter = splitter;
+  client.decompressor = dec;
+  client.deserializer = des;
+  splitter.pipe(dec);
+  dec.pipe(des);
+  des.on('data', (parsed) => client.emit(parsed.data.name, parsed.data.params));
+  bot._client = client;
+
+  attachEarlyPacketDropFilter(bot, {
+    isOnlineAuthed: () => true,
+    isEcoMode: () => true
+  });
+
+  let splitterPushes = 0;
+  let decompressorPushes = 0;
+  let deserializerCalls = 0;
+  const origSplitterPush = splitter.push.bind(splitter);
+  splitter.push = function spySplitterPush(chunk, enc) {
+    if (chunk !== null) splitterPushes += 1;
+    return origSplitterPush(chunk, enc);
+  };
+  const origDecPush = dec.push.bind(dec);
+  dec.push = function spyDecPush(chunk, enc) {
+    if (chunk !== null) decompressorPushes += 1;
+    return origDecPush(chunk, enc);
+  };
+  const origDesTransform = des._transform;
+  des._transform = function spyDesTransform(chunk, enc, cb) {
+    deserializerCalls += 1;
+    return origDesTransform.call(this, chunk, enc, cb);
+  };
+
+  const received = [];
+  for (const ev of ['keep_alive', 'set_passengers', 'entity_destroy', 'update_time', 'update_view_position', 'world_particles']) {
+    client.on(ev, (params) => received.push({ ev, params }));
+  }
+
+  // Capture framed TCP packets via framer.on('data') so we can slice TCP chunks arbitrarily
+  const framedBuffers = [];
+  framer.on('data', (chunk) => framedBuffers.push(chunk));
+  const framePacket = (name, params) => {
+    const raw = ser.createPacketBuffer({ name, params });
+    comp.write(raw);
+    const compressed = comp.read();
+    assert.ok(Buffer.isBuffer(compressed) && compressed.length > 0, `Compressed buffer expected for ${name}`);
+    framer.write(compressed);
+  };
+
+  // Uncompressed farm noise (<256B) dropped directly inside Splitter._transform
+  for (let i = 0; i < 60; i += 1) {
+    framePacket('set_passengers', { entityId: 999, passengers: [1001, 1002] });
+    framePacket('entity_destroy', { entityIds: [777, 778] });
+    framePacket('update_view_position', { chunkX: i, chunkZ: i });
+    framePacket('set_cooldown', { itemId: 1, cooldownTicks: 10 });
+  }
+  const smallStream = Buffer.concat(framedBuffers.splice(0));
+  assert.ok(smallStream.length > 500, 'Expected non-empty framed farm stream');
+  // Feed in 7-byte, remainder-2, and big chunks across packet boundaries
+  let cur = 0;
+  while (cur < smallStream.length) {
+    const step = Math.min(smallStream.length - cur, (cur % 19) + 3);
+    splitter.write(smallStream.subarray(cur, cur + step));
+    cur += step;
+  }
+  assert.strictEqual(splitter.buffer.length, 0, 'Splitter remainder must drain cleanly');
+  assert.strictEqual(splitterPushes, 0, 'Uncompressed AFK farm packets must drop inside Splitter._transform before pushing downstream');
+  assert.strictEqual(decompressorPushes, 0, 'Decompressor must not wake downstream on uncompressed farm drops');
+  assert.strictEqual(deserializerCalls, 0, 'Deserializer must never run for dropped uncompressed farm packets');
+
+  // Compressed farm noise (>=256B) dropped inside Decompressor._transform BEFORE Deserializer
+  const manyIds = Array.from({ length: 140 }, (_, idx) => 2000 + idx);
+  for (let i = 0; i < 15; i += 1) {
+    framePacket('set_passengers', { entityId: 999, passengers: manyIds });
+    framePacket('entity_destroy', { entityIds: manyIds });
+  }
+  const bigStream = Buffer.concat(framedBuffers.splice(0));
+  assert.ok(bigStream.length > 500, 'Expected non-empty compressed framed farm stream');
+  splitter.write(bigStream);
+  assert.strictEqual(decompressorPushes, 0, 'Compressed non-self farm packets (>=256B) must drop inside Decompressor before Deserializer');
+  assert.strictEqual(deserializerCalls, 0, 'Deserializer must have 0 wakeups for compressed non-self farm packets');
+
+  // Critical packets MUST pass 100% + update_time throttles after initial packet
+  framePacket('keep_alive', { keepAliveId: 42n });
+  framePacket('entity_destroy', { entityIds: [777, 888, 779] });
+  framePacket('set_passengers', { entityId: 999, passengers: [500] });
+  framePacket('update_time', { age: 100n, time: 6000n });
+  framePacket('update_time', { age: 101n, time: 6001n });
+  const critStream = Buffer.concat(framedBuffers.splice(0));
+  assert.ok(critStream.length > 20, 'Expected non-empty critical packet stream');
+  splitter.write(critStream);
+
+  assert.strictEqual(received.filter((r) => r.ev === 'keep_alive').length, 1, 'keep_alive passes through zero-copy Splitter');
+  assert.strictEqual(received.filter((r) => r.ev === 'entity_destroy').length, 1, 'Mounted vehicle entity_destroy passes');
+  assert.strictEqual(received.filter((r) => r.ev === 'set_passengers').length, 1, 'Self mounting set_passengers passes');
+  assert.strictEqual(received.filter((r) => r.ev === 'update_time').length, 1, 'update_time passes once then throttles in eco online mode');
+
+  // Partial 2-byte trailing fragment copies off large TCP slab
+  const partialSrc = Buffer.alloc(65536, 0x01);
+  partialSrc[65534] = 0x7f;
+  partialSrc[65535] = 0x05;
+  splitter.buffer = Buffer.alloc(0);
+  splitter.write(partialSrc.subarray(65534));
+  assert.strictEqual(splitter.buffer.length, 2);
+  assert.notStrictEqual(splitter.buffer.buffer, partialSrc.buffer, 'Small partial tail must not pin source 64KB TCP slab');
+
+  // 19b. 1.20.4 anonymousNbt ActionBar & LUT check
+  const lut1204 = buildPlayPacketLut('1.20.4');
+  assert.ok(lut1204, '1.20.4 Play packet LUT builds');
+  const ser1204 = createSerializer({ state: 'play', isServer: true, version: '1.20.4' });
+  const dec1204 = createDecompressor(256, true);
+  const comp1204 = createCompressor(256);
+  const des1204 = createDeserializer({ state: 'play', isServer: false, version: '1.20.4', noErrorLogging: true });
+  const bot1204 = new EventEmitter();
+  bot1204.version = '1.20.4';
+  bot1204.username = 'NbtBot';
+  bot1204.player = { uuid: botUuid };
+  bot1204.players = { NbtBot: bot1204.player };
+  bot1204.entity = { id: 600, position: { x: 0, y: 64, z: 0 } };
+  const client1204 = new EventEmitter();
+  client1204.version = '1.20.4';
+  client1204.protocolState = 'play';
+  client1204.state = 'play';
+  client1204.uuid = botUuid;
+  client1204.username = 'NbtBot';
+  client1204.compressor = comp1204;
+  client1204.decompressor = dec1204;
+  client1204.deserializer = des1204;
+  comp1204.pipe(dec1204);
+  dec1204.pipe(des1204);
+  des1204.on('data', (parsed) => client1204.emit(parsed.data.name, parsed.data.params));
+  bot1204._client = client1204;
+  let nbtHudCount = 0;
+  client1204.on('system_chat', () => { nbtHudCount += 1; });
+  client1204.on('action_bar', () => { nbtHudCount += 1; });
+  attachEarlyPacketDropFilter(bot1204, { isOnlineAuthed: () => true, isEcoMode: () => true });
+
+  comp1204.write(ser1204.createPacketBuffer({ name: 'action_bar', params: { text: { type: 'string', value: 'Mana: 100/100' } } }));
+  comp1204.write(ser1204.createPacketBuffer({ name: 'system_chat', params: { content: { type: 'string', value: 'TPS: 20.0' }, isActionBar: true } }));
+  assert.strictEqual(nbtHudCount, 0, 'Safe 1.20.4 TAG_String NBT ActionBars drop before Deserializer');
+
+  comp1204.write(ser1204.createPacketBuffer({ name: 'system_chat', params: { content: { type: 'compound', value: { text: { type: 'string', value: 'Vui long /dn' } } }, isActionBar: true } }));
+  assert.strictEqual(nbtHudCount, 1, '1.20.4 compound /dn auth prompt MUST pass');
+
+  const safeCompoundPkt = ser1204.createPacketBuffer({ name: 'system_chat', params: { content: { type: 'compound', value: { text: { type: 'string', value: 'Coins: 5000' } } }, isActionBar: true } });
+  comp1204.write(safeCompoundPkt);
+  assert.strictEqual(nbtHudCount, 2, 'First safe 1.20.4 compound ActionBar parses once');
+  client1204._kingmcNoteSafeHud();
+  comp1204.write(safeCompoundPkt);
+  assert.strictEqual(nbtHudCount, 2, 'Repeated safe 1.20.4 compound ActionBar drops before Deserializer');
+
+  // 19c. purgeAfkWorldState clears columns, entities, players & uuidToUsername
+  const unloadedCols = [];
+  const afkBot = {
+    username: 'AfkHero',
+    entity: { id: 10, position: { x: 0, y: 64, z: 0 }, yaw: 0, pitch: 0 },
+    vehicle: { id: 20 },
+    player: { username: 'AfkHero', uuid: 'uuid-self' },
+    players: {
+      AfkHero: { username: 'AfkHero', uuid: 'uuid-self' },
+      Farmer1: { username: 'Farmer1', uuid: 'uuid-1' },
+      Farmer2: { username: 'Farmer2', uuid: 'uuid-2' }
+    },
+    uuidToUsername: { 'uuid-self': 'AfkHero', 'uuid-1': 'Farmer1', 'uuid-2': 'Farmer2' },
+    entities: {
+      10: { id: 10, metadata: [] },
+      20: { id: 20, metadata: [] },
+      101: { id: 101, metadata: [1, 2] },
+      102: { id: 102, metadata: [3, 4] }
+    },
+    world: {
+      getColumns: () => [{ chunkX: 0, chunkZ: 0 }, { chunkX: 1, chunkZ: 1 }],
+      unloadColumn: (x, z) => unloadedCols.push([x, z])
+    }
+  };
+  setAfkWorldChunkLock(afkBot, true);
+  assert.strictEqual(unloadedCols.length, 2, 'All world columns unloaded on AFK lock');
+  assert.deepStrictEqual(Object.keys(afkBot.entities).sort(), ['10', '20']);
+  assert.deepStrictEqual(Object.keys(afkBot.players), ['AfkHero']);
+  assert.deepStrictEqual(afkBot.uuidToUsername, { 'uuid-self': 'AfkHero' });
+  const noopRes = purgeAfkWorldState(afkBot);
+  assert.strictEqual(noopRes.unloadedChunks, 0);
+
+  // 19d. ServerMonitor detaches fallback timer & physicsTick listener once 'time' arrives
+  const monitor = new ServerMonitor({ sampleMs: 20000 });
+  const timeBot = new EventEmitter();
+  monitor.attach(timeBot);
+  assert.ok(monitor.timer !== null, 'Fallback TPS timer starts when world time is missing');
+  assert.strictEqual(timeBot.listenerCount('physicsTick'), 1);
+  timeBot.time = { age: 100 };
+  timeBot.emit('time');
+  assert.strictEqual(monitor.timer, null, 'Fallback TPS timer stops once server time arrives');
+  assert.strictEqual(timeBot.listenerCount('physicsTick'), 0, 'physicsTick listener removed once server time arrives');
+  monitor.detach();
+
+  // 19e. MinecraftSession ecoMode connect options (viewDistance: 2, enableServerListing: false) & public chat burst cap
+  const mfMod = require('mineflayer');
+  const origCreateBot = mfMod.createBot;
+  let capturedOptions = null;
+  let createdBotRef = null;
+  const chatSess = new MinecraftSession({
+    workerId: '19',
+    mc: { host: 'kingmc.vn', port: 25565, username: 'Wave8Bot', password: 'pw', viewDistance: 'tiny', version: '1.20.1' }
+  }, createSilentLogger());
+  mfMod.createBot = (opts) => {
+    capturedOptions = opts;
+    const mockBot = new EventEmitter();
+    mockBot.settings = { viewDistance: opts.viewDistance, enableServerListing: true };
+    mockBot.end = () => {};
+    mockBot._client = new EventEmitter();
+    createdBotRef = mockBot;
+    return mockBot;
+  };
+  try {
+    chatSess.manualStop = false;
+    await chatSess.connect();
+  } finally {
+    mfMod.createBot = origCreateBot;
+  }
+  assert.strictEqual(capturedOptions.viewDistance, 2, 'Eco AFK session passes minimum viewDistance 2 instead of tiny (6)');
+  assert.strictEqual(createdBotRef.settings.enableServerListing, false, 'enableServerListing forced false');
+
+  chatSess.state = 'online';
+  const chatEvents = [];
+  chatSess.on('event', (e) => { if (e.type === 'chat') chatEvents.push(e); });
+  for (let i = 1; i <= 12; i += 1) {
+    chatSess.recordChat(createdBotRef, `Random_${i}`, `Spam message number ${i}`);
+  }
+  assert.strictEqual(chatEvents.length, 6, 'Eco online mode caps public player chat burst to 6 messages per 2s');
+  chatSess.recordChat(createdBotRef, 'Friend', 'Direct whisper always passes', true);
+  assert.strictEqual(chatEvents.length, 7, 'Whispers must bypass public chat flood cap');
+
+  chatSess.clearTimers();
+  chatSess.cleanupSessionResources(createdBotRef);
+  stopEntityPruner(bot);
+  stopEntityPruner(bot1204);
+  console.log('✅ 19. Wave-8 Zero-Copy Splitter, Inflate-Drop Decompressor, 1.20.4 NBT HUD, Purge & Chat Cap verified 100%.');
+}
+
 async function main() {
   console.log('--- [WORKER SYSTEM OPTIMIZATION & RESILIENCE TESTS] ---');
   await testManagerReporterDigestAndRollback();
@@ -1904,6 +2180,7 @@ async function main() {
   await testHumanizedEventsAndNetworkTelemetry();
   await testWave6SourceCoalescingDigestBucketAndStreamingZlibGuard();
   await testWave7CommandIdempotencyQueueMergeAndAfkPrune();
+  await testWave8ExtremeFarmZeroCopyAndBandwidthOptimization();
   console.log('\n🎉 ALL WORKER OPTIMIZATION & RESILIENCE TESTS PASSED 100%!');
 }
 
