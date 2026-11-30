@@ -2430,6 +2430,68 @@ async function testW19ResetWipesProxyAndChatState() {
   console.log('✅ 19. [W-19] Reset proxy, chat signatures & reporter queue cleanup verified.');
 }
 
+async function testW20LiveProxyReconnectAndDigestScope() {
+  console.log('20. [W-20] Testing applyManagerSettings live MC reconnect on proxy change, MC-only proxy scope & digest tracking...');
+  const { computeBotStateDigest } = require('../src/domain/worker-state');
+
+  const dDirect = computeBotStateDigest({ state: 'afk', health: 20, food: 20, proxyEnabled: false, ip: '198.51.100.7' });
+  const dProxied = computeBotStateDigest({ state: 'afk', health: 20, food: 20, proxyEnabled: true, ip: '8.8.4.4' });
+  assert.notStrictEqual(dDirect, dProxied, 'computeBotStateDigest must change when proxyEnabled / MC IP changes');
+
+  const session = new MinecraftSession({
+    workerId: 'w-w20',
+    transport: 'wispbyte-poll',
+    mc: { hosts: ['kingmc.vn'], port: 25565, username: 'ProxyUser', password: '' },
+    afk: { mode: 'still' }
+  }, quietLogger);
+  session.hostPublicIp = '198.51.100.7';
+  let restartCalls = 0;
+  session.restart = async () => {
+    restartCalls += 1;
+    return session.getStatus();
+  };
+
+  // Stopped session (no active bot) must update proxy without auto-starting
+  session.manualStop = true;
+  session.bot = null;
+  session.state = 'stopped';
+  session.applyManagerSettings({ proxyUrl: 'socks5://1.1.1.1:1080' });
+  assert.strictEqual(restartCalls, 0, 'Stopped session must NOT restart on proxy setting update');
+  assert.strictEqual(session.getStatus().ip, '1.1.1.1');
+  assert.strictEqual(session.getStatus().proxyEnabled, true);
+
+  // Active online session must trigger live restart so Minecraft reconnects via new proxy
+  session.manualStop = false;
+  session.bot = { player: { username: 'ProxyUser' } };
+  session.state = 'afk';
+  session.applyManagerSettings({ proxyUrl: 'socks5://8.8.4.4:1080' });
+  assert.strictEqual(restartCalls, 1, 'Online session must trigger restart() when proxy changes');
+  assert.strictEqual(session.getStatus().ip, '8.8.4.4');
+  assert.strictEqual(session.getStatus().hostIp, null);
+
+  // Idempotent same proxy must not restart again
+  session.applyManagerSettings({ proxyUrl: 'socks5://8.8.4.4:1080' });
+  assert.strictEqual(restartCalls, 1, 'Unchanged proxyUrl must NOT trigger redundant restart');
+
+  // ManagerReporter HTTP fetch must go directly to Manager URL regardless of session proxy
+  const fetchedUrls = [];
+  const reporter = new ManagerReporter({
+    baseUrl: 'http://manager.local:3000',
+    workerId: 'w-w20',
+    secret: 'sec-w20',
+    logger: quietLogger,
+    fetchImpl: async (url) => {
+      fetchedUrls.push(String(url));
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({ ok: true, settingsRevision: 2 }) };
+    }
+  });
+  await reporter.sendHeartbeat(session.getStatus());
+  assert.deepStrictEqual(fetchedUrls, ['http://manager.local:3000/api/v1/workers/w-w20/heartbeat']);
+  session.bot = null;
+  await session.stop('test_cleanup', { emitEvent: false });
+  console.log('✅ 20. [W-20] Live MC proxy reconnect, digest tracking & direct Manager HTTP verified.');
+}
+
 async function main() {
   console.log('--- [WORKER DEEP AUDIT FIXES REGRESSION TESTS] ---');
   await testW01NonLifecycleTimeoutPreservesSession();
@@ -2451,6 +2513,7 @@ async function main() {
   await testW17BootstrapManuallyStoppedGuard();
   await testW18ResourceAndAdaptivePollingOptimizations();
   await testW19ResetWipesProxyAndChatState();
+  await testW20LiveProxyReconnectAndDigestScope();
   console.log('\n🎉 ALL WORKER DEEP AUDIT FIXES REGRESSION TESTS PASSED 100%!');
 }
 

@@ -1641,16 +1641,29 @@ class MinecraftSession extends EventEmitter {
         const nextProxySig = nextProxy
           ? `${nextProxy.type || 'socks5'}:${nextProxy.host || ''}:${nextProxy.port || ''}:${nextProxy.username || ''}:${nextProxy.password || ''}`
           : '';
+        const proxyChanged = nextProxySig !== prevProxySig;
         this.proxy = nextProxy;
         this.proxyConfigError = null;
         if (this.restriction && this.restriction !== 'manager_check_failed') {
           this.restriction = null;
         }
-        if (['ip_limited', 'banned'].includes(this.state) && nextProxySig !== prevProxySig) {
+        if (['ip_limited', 'banned'].includes(this.state) && proxyChanged) {
           this.state = 'stopped';
           this.lastKickReason = null;
           this.lastError = null;
           this.lastStateAt = new Date().toISOString();
+        }
+        if (proxyChanged) {
+          if (!nextProxy && typeof this.resolvePublicIp === 'function') {
+            void this.resolvePublicIp();
+          }
+          if (!this.manualStop && this.bot && ['online', 'afk', 'afk_locked', 'entering', 'connecting', 'authenticating'].includes(this.state)) {
+            void this.restart().catch((err) => {
+              this.logger?.warn?.('worker_proxy_change_restart_failed', { error: err?.message });
+            });
+          } else {
+            this.emit('state', this.getStatus());
+          }
         }
       } catch (err) {
         this.proxyConfigError = err?.message || 'Invalid proxy configuration.';

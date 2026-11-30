@@ -49,12 +49,14 @@ function computeBotStateDigest(status = {}) {
   const restriction = String(status.restriction || '');
   const username = String(status.username || '');
   const manuallyStopped = status.manuallyStopped ? '1' : '0';
+  const proxyFlag = status.proxyEnabled ? '1' : '0';
+  const mcIp = String(status.ip || '');
   const invRev = status.inventory?.revision ?? 0;
   const winSig = status.currentWindow
     ? `${status.currentWindow.title || ''}:${Array.isArray(status.currentWindow.slots) ? status.currentWindow.slots.length : 0}:${status.currentWindow.revision || 0}`
     : '';
 
-  const payload = `${stateStr}|${health}|${food}|${totems}|${loc}|${dim}|${pingBucket}|${err}|${restriction}|${username}|${manuallyStopped}|${invRev}|${winSig}`;
+  const payload = `${stateStr}|${health}|${food}|${totems}|${loc}|${dim}|${pingBucket}|${err}|${restriction}|${username}|${manuallyStopped}|${proxyFlag}|${mcIp}|${invRev}|${winSig}`;
   return fastHexDigest64(payload);
 }
 
